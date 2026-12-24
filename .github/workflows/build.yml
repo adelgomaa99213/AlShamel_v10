@@ -1,0 +1,353 @@
+name: AlShamel FULL Build (data + icon)
+
+on:
+  push:
+    branches: [ main ]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      apk_name:
+        description: 'اسم ملف APK (بدون .apk)'
+        required: false
+        default: 'الشامل'
+      app_name:
+        description: 'اسم التطبيق على الهاتف (اتركه فارغاً للإبقاء على الحالي)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # عند الدفع (push) يُؤخذ الاسم من Settings > Variables إن وُجد
+  APK_NAME: ${{ inputs.apk_name || vars.APK_NAME || 'الشامل' }}
+  APP_NAME: ${{ inputs.app_name || vars.APP_NAME || '' }}
+
+jobs:
+  build_and_release:
+    name: Unzip, Build Signed APKs & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 2. Auto-Unzip Any Archive
+        run: |
+          shopt -s nullglob dotglob
+          # الأقدم أولاً حتى يغلب أحدث ملف مرفوع، أياً كان اسمه
+          mapfile -t ZIPS < <(for z in ./*.zip; do
+            printf '%s\t%s\n' "$(git log -1 --format=%ct -- "$z")" "$z"
+          done | sort -n -k1,1 | cut -f2-)
+          for zipfile in "${ZIPS[@]}"; do
+            echo ">>> فك ضغط $zipfile"
+            TMP=$(mktemp -d)
+            unzip -o -q "$zipfile" -d "$TMP"
+            # المشروع قد يكون داخل مجلد فرعي
+            PUBSPEC=$(find "$TMP" -name pubspec.yaml -not -path '*/__MACOSX/*' -printf '%d\t%p\n' | sort -n | head -n 1 | cut -f2-)
+            if [ -n "$PUBSPEC" ]; then
+              cp -a "$(dirname "$PUBSPEC")"/. ./
+            else
+              echo "::warning::$zipfile لا يحتوي مشروعاً، سيُفك في الجذر"
+              cp -a "$TMP"/. ./
+            fi
+            rm -rf "$TMP" "$zipfile"
+          done
+
+          if [ ! -f pubspec.yaml ]; then
+            echo "::error::لم يتم العثور على pubspec.yaml"
+            exit 1
+          fi
+
+          if [ -d assets ]; then
+            find assets -type f -name "*.zip" -print0 | while IFS= read -r -d '' asset_zip; do
+              unzip -o -q "$asset_zip" -d "$(dirname "$asset_zip")"
+              rm -f "$asset_zip"
+            done
+          fi
+
+          # حماية: لا يُستخدم مجلد المفاتيح داخل الأرشيف أبداً
+          rm -rf signing_credentials_DO_NOT_COMMIT
+
+      - name: 3. Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 4. Setup Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.27.4'
+          channel: 'stable'
+          cache: true
+
+      - name: 4.5 Static Analysis (fails fast, on errors only)
+        run: |
+          # تصحيح قديم محتمل في Dart
+          grep -rl "FloatingActionButton\.mini(" lib 2>/dev/null | xargs -r sed -i 's/FloatingActionButton\.mini(/FloatingActionButton.small(/g'
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: 5. Cache Mushaf Data & Fonts
+        uses: actions/cache@v4
+        with:
+          path: |
+            assets/data
+            assets/fonts/qpc_v4_tajweed
+            build_cache/meta
+          key: mushaf-assets-v3-${{ hashFiles('scripts/build_quran_data.py', 'scripts/fetch_fonts.py', 'scripts/build_unified_library.py') }}
+
+      - name: 6. Fetch Mushaf Data (604 pages) from Quran.com API
+        run: python3 scripts/build_quran_data.py
+
+      - name: 6.5 Build & Verify Unified Quran Library
+        run: |
+          python3 scripts/build_unified_library.py
+          python3 -c "import sqlite3; d=sqlite3.connect('assets/data/quran_unified_master.db'); print(d.execute('PRAGMA integrity_check').fetchone()[0]); print(d.execute('SELECT book_slug FROM library_catalog').fetchall())"
+
+      - name: 7. Fetch & Verify Official KFGQPC Tajweed Fonts
+        env:
+          MUSHAF_FONTS_ZIP_URL: ${{ secrets.MUSHAF_FONTS_ZIP_URL }}
+        run: python3 scripts/fetch_fonts.py
+
+      - name: 8. Rebuild Android Project (idempotent)
+        run: |
+          rm -rf android
+          flutter create . --platforms=android --org com.alfirdaws --project-name almushaf_almuhaffiz
+          rm -rf test
+          python3 scripts/patch_android.py
+
+          python3 - <<'PY'
+          import glob, os, re
+          from xml.sax.saxutils import escape
+
+          def edit(path, pattern, repl, check, append=None):
+              s = open(path, encoding='utf-8').read()
+              s = re.sub(pattern, repl, s)
+              if append and not re.search(check, s):
+                  s = s.rstrip('\n') + '\n' + append + '\n'
+              if not re.search(check, s):
+                  raise SystemExit('::error::لم يُطبَّق التعديل على %s: %s' % (path, check))
+              open(path, 'w', encoding='utf-8').write(s)
+
+          settings = glob.glob('android/settings.gradle*')[0]
+          app = glob.glob('android/app/build.gradle*')[0]
+          edit(settings, r'(com\.android\.application["\x27]\)?\s+version\s+["\x27])[\d.]+', r'\g<1>8.2.2', r'8\.2\.2')
+          edit(app, r'compileSdk(Version)?\s*=?\s*(flutter\.compileSdkVersion|\d+)', 'compileSdk = 35', r'compileSdk = 35')
+          edit('android/gradle/wrapper/gradle-wrapper.properties', r'gradle-[\d.]+-(all|bin)\.zip', r'gradle-8.4-\1.zip', r'gradle-8\.4-')
+          edit('android/gradle.properties', r'android\.enableJetifier=\w+', 'android.enableJetifier=false',
+               r'android\.enableJetifier=false', append='android.enableJetifier=false')
+
+          # للهواتف الحديثة: Android 8.0 فما فوق، ومعالج arm64 فقط
+          edit(app, r'minSdk(Version)?\s*=?\s*(flutter\.minSdkVersion|\d+)', 'minSdk = 26', r'minSdk = 26')
+          others = ', '.join("'lib/%s/**'" % a for a in ('armeabi-v7a', 'x86', 'x86_64'))
+          if app.endswith('.kts'):
+              block = 'android { packaging { jniLibs { excludes += listOf(%s) } } }' % others.replace("'", '"')
+          else:
+              block = 'android { packagingOptions { jniLibs { excludes += [%s] } } }' % others
+          edit(app, r'(?!x)x', '', r'jniLibs \{ excludes', append=block)
+
+          # شاشة كاملة خلف الكاميرا (مرة واحدة لكل style)
+          item = '<item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>'
+          for f in glob.glob('android/app/src/main/res/**/styles.xml', recursive=True):
+              s = open(f, encoding='utf-8').read()
+              if item not in s:
+                  open(f, 'w', encoding='utf-8').write(s.replace('</style>', '    %s\n    </style>' % item))
+
+          name = os.environ.get('APP_NAME', '')
+          if name:
+              value = escape(name, {'"': '&quot;'}).replace("'", "\\'")
+              edit('android/app/src/main/AndroidManifest.xml', r'android:label="[^"]*"',
+                   lambda m: 'android:label="%s"' % value, r'android:label=')
+          PY
+
+      - name: 9. Configure Release Signing (real key only)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_PASSWORD KEY_ALIAS; do
+            if [ -z "${!v}" ]; then echo "::error::السر $v غير مضبوط"; exit 1; fi
+          done
+          KS="$PWD/android/app/release.keystore"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 --decode > "$KS" \
+            || { echo "::error::KEYSTORE_BASE64 ليس Base64 صالحاً"; exit 1; }
+          keytool -certreq -keystore "$KS" -alias "$KEY_ALIAS" -storepass "$KEYSTORE_PASSWORD" \
+            -keypass "$KEY_PASSWORD" -file "$RUNNER_TEMP/check.csr" >/dev/null \
+            || { echo "::error::المفتاح أو الاسم المستعار أو كلمة المرور غير متطابقة"; exit 1; }
+          # بصمة الشهادة المتوقعة، تُقارن بها بصمة APK بعد البناء
+          FP=$(keytool -exportcert -keystore "$KS" -alias "$KEY_ALIAS" -storepass "$KEYSTORE_PASSWORD" | sha256sum | cut -d' ' -f1)
+          echo "EXPECTED_CERT_SHA256=$FP" >> "$GITHUB_ENV"
+
+          KS="$KS" python3 - <<'PY'
+          import glob, os, re
+
+          def prop(v):  # ترميز ملفات java.util.Properties
+              v = v.replace('\\', '\\\\')
+              v = ''.join(c if 32 <= ord(c) < 127 else '\\u%04x' % ord(c) for c in v)
+              return '\\' + v if v.startswith(' ') else v
+
+          with open('android/key.properties', 'w') as f:
+              for k, e in (('storeFile', 'KS'), ('storePassword', 'KEYSTORE_PASSWORD'),
+                           ('keyAlias', 'KEY_ALIAS'), ('keyPassword', 'KEY_PASSWORD')):
+                  f.write('%s=%s\n' % (k, prop(os.environ[e])))
+
+          path = glob.glob('android/app/build.gradle*')[0]
+          kts = path.endswith('.kts')
+          s = open(path, encoding='utf-8').read()
+          s = re.sub(r'\n[ \t]*// SIGNING-BEGIN.*?// SIGNING-END', '', s, flags=re.S)
+
+          if kts:
+              block = '''
+              // SIGNING-BEGIN
+              signingConfigs {
+                  create("release") {
+                      val props = Properties()
+                      rootProject.file("key.properties").inputStream().use { props.load(it) }
+                      storeFile = file(props.getProperty("storeFile"))
+                      storePassword = props.getProperty("storePassword")
+                      keyAlias = props.getProperty("keyAlias")
+                      keyPassword = props.getProperty("keyPassword")
+                      enableV1Signing = true
+                      enableV2Signing = true
+                      enableV3Signing = true
+                  }
+              }
+              // SIGNING-END'''
+              release = 'signingConfig = signingConfigs.getByName("release")'
+              if 'import java.util.Properties' not in s:
+                  s = 'import java.util.Properties\n' + s
+          else:
+              block = '''
+              // SIGNING-BEGIN
+              signingConfigs {
+                  release {
+                      def props = new Properties()
+                      rootProject.file('key.properties').withInputStream { props.load(it) }
+                      storeFile file(props['storeFile'])
+                      storePassword props['storePassword']
+                      keyAlias props['keyAlias']
+                      keyPassword props['keyPassword']
+                      enableV1Signing true
+                      enableV2Signing true
+                      enableV3Signing true
+                  }
+              }
+              // SIGNING-END'''
+              release = 'signingConfig = signingConfigs.release'
+
+          s, inserted = re.subn(r'(?m)^android\s*\{', lambda m: m.group(0) + block, s, count=1)
+          s = re.sub(r'signingConfig\s*=?\s*signingConfigs\.(getByName\("\w+"\)|\w+)', lambda m: release, s)
+          if inserted != 1 or s.count(release) != 1:
+              raise SystemExit('::error::تعذر ضبط التوقيع في ' + path)
+          open(path, 'w', encoding='utf-8').write(s)
+          PY
+
+      - name: 10. Get Packages & Generate Launcher Icons
+        run: |
+          flutter pub get
+          dart run flutter_launcher_icons
+
+      - name: 11. Build Release APKs (arm64)
+        run: |
+          VERSION_NAME="1.1.${{ github.run_number }}"
+          BUILD_NUMBER="$((1000 + ${{ github.run_number }}))"
+          DEFS="--dart-define=APP_VERSION=$VERSION_NAME --dart-define=BUILD_NUMBER=$BUILD_NUMBER --dart-define=CONFIG_URL=https://raw.githubusercontent.com/${{ github.repository }}/main/config.json"
+          flutter build apk --release --target-platform android-arm64 --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
+
+      - name: 11.5 Verify APK Signature & Manifest
+        run: |
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$BT/apksigner" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/sig.txt"
+          grep -qi "$EXPECTED_CERT_SHA256" "$RUNNER_TEMP/sig.txt" \
+            || { echo "::error::الملف غير موقَّع بمفتاح الإصدار"; exit 1; }
+          "$BT/aapt2" dump badging "$APK" | grep -E "^package|sdkVersion|targetSdkVersion|native-code|testOnly" | tee "$RUNNER_TEMP/badging.txt"
+          grep -qx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/badging.txt" \
+            || { echo "::error::الملف يحوي معماريات غير arm64-v8a أو لا يحويها"; exit 1; }
+          # لا يُنشر تطبيق بلا مصحف: الفهرس والصفحات الـ604 والخطوط
+          unzip -Z1 "$APK" > "$RUNNER_TEMP/files.txt"
+          grep -qx 'assets/flutter_assets/assets/data/index.json' "$RUNNER_TEMP/files.txt" || { echo "::error::index.json غير موجود داخل APK"; exit 1; }
+          PAGES=$(grep -cE '^assets/flutter_assets/assets/data/pages/[0-9]+\.json$' "$RUNNER_TEMP/files.txt" || true)
+          [ "$PAGES" -eq 604 ] || { echo "::error::عدد صفحات المصحف داخل APK = $PAGES بدل 604"; exit 1; }
+          grep -q '^com\.alfirdaws\.' <(grep -oE "name='[^']+'" "$RUNNER_TEMP/badging.txt" | cut -d"'" -f2) || { echo "::error::معرّف التطبيق ليس com.alfirdaws"; exit 1; }
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libflutter.so' || { echo "::error::محرك Flutter مفقود"; exit 1; }
+
+      - name: 11.6 Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # فشل التثبيت يوقف البناء فلا يُنشر ملف لا يُثبَّت
+      - name: 11.7 Install Test on Emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          # صورة google_apis تشغّل arm64 بالترجمة، وإن لم تدعمه نتخطى الاختبار بتحذير
+          script: |
+            if adb shell getprop ro.product.cpu.abilist | grep -q arm64-v8a; then adb install build/app/outputs/flutter-apk/app-release.apk; else echo "::warning::المحاكي لا يدعم arm64، لم يُختبر التثبيت"; fi
+
+      - name: 12. Prepare Release Artifacts
+        id: apk
+        run: |
+          SAFE=$(printf '%s' "$APK_NAME" | tr -d '\r\n' | tr ' /\\:*?"<>|[]' '-')
+          # GitHub يحذف الحروف العربية من ملفات الإصدار، فنستعمل اسماً لاتينياً هناك
+          LATIN=$(printf '%s' "$SAFE" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | sed 's/^[-._]*//; s/[-._]*$//')
+          FILE="${LATIN:-AlShamel}-v1.1.${{ github.run_number }}-arm64.apk"
+          ARABIC="${SAFE:-app}-v1.1.${{ github.run_number }}.apk"
+          mkdir -p release_output artifact_output
+          cp build/app/outputs/flutter-apk/app-release.apk "release_output/$FILE"
+          cp build/app/outputs/flutter-apk/app-release.apk "artifact_output/$ARABIC"
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+          echo "arabic=$ARABIC" >> "$GITHUB_OUTPUT"
+          (cd release_output && sha256sum -- *.apk)
+
+      # يبقى الملف باسمه العربي هنا حتى لو غيّره GitHub في الإصدارات
+      - name: 12.5 Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: artifact_output/*.apk
+
+      - name: 13. Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.1.{0}', github.run_number) }}
+          target_commitish: ${{ github.sha }}
+          name: "المصحف المحفِّظ الشَّامِل — الإصدار ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.1.{0}', github.run_number) }}"
+          body: |
+            ### التحميل المباشر لتطبيق **المصحف المحفِّظ الشَّامِل (الفردوس)**
+            - **النسخة الشاملة لجميع أجهزة أندرويد:** `${{ steps.apk.outputs.file }}`
+
+            🌐 **الموقع الرسمي للمطور:** [الفردوس لتطبيقات الأندرويد](https://al-firdaws-rust.vercel.app)
+          files: |
+            release_output/*.apk
+          fail_on_unmatched_files: true
+          make_latest: true
+          draft: false
+          prerelease: false
+
+      # GitHub قد يحذف الحروف العربية من اسم ملف الإصدار، فنضبط الاسم الظاهر
+      - name: 14. Set Arabic Display Name
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.apk.outputs.arabic }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.1.{0}', github.run_number) }}
+        run: |
+          ID=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq '.assets[] | select(.name | endswith(".apk")) | .id' | head -n 1)
+          gh api -X PATCH "repos/${{ github.repository }}/releases/assets/$ID" -f label="$NAME"
