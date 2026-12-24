@@ -259,54 +259,12 @@ jobs:
           flutter pub get
           dart run flutter_launcher_icons
 
-      - name: 10.3 Cache Gradle Downloads
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper
-          key: gradle-v1-${{ runner.os }}-agp8.2.2-flutter3.27.4
-          restore-keys: gradle-v1-${{ runner.os }}-
-
-      # Maven Central يرفض أحياناً خوادم GitHub برمز 429، فنستعمل مرآة Google له
-      - name: 10.4 Use Maven Central Mirror
-        run: |
-          mkdir -p ~/.gradle/init.d
-          cat > ~/.gradle/init.d/mirror.gradle <<'GRADLE'
-          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
-          def redirect = { repos ->
-              repos.configureEach { repo ->
-                  if (repo instanceof MavenArtifactRepository) {
-                      def u = repo.url.toString()
-                      if (u.contains('repo.maven.apache.org') || u.contains('repo1.maven.org')) {
-                          repo.url = mirror
-                      }
-                  }
-              }
-          }
-          beforeSettings { settings -> redirect(settings.pluginManagement.repositories) }
-          settingsEvaluated { settings ->
-              redirect(settings.pluginManagement.repositories)
-              redirect(settings.dependencyResolutionManagement.repositories)
-          }
-          allprojects {
-              redirect(buildscript.repositories)
-              redirect(repositories)
-          }
-          GRADLE
-
       - name: 11. Build Release APKs (arm64)
         run: |
           VERSION_NAME="1.1.${{ github.run_number }}"
           BUILD_NUMBER="$((1000 + ${{ github.run_number }}))"
           DEFS="--dart-define=APP_VERSION=$VERSION_NAME --dart-define=BUILD_NUMBER=$BUILD_NUMBER --dart-define=CONFIG_URL=https://raw.githubusercontent.com/${{ github.repository }}/main/config.json"
-          # ثلاث محاولات لتجاوز أخطاء الشبكة المؤقتة
-          for attempt in 1 2 3; do
-            if flutter build apk --release --target-platform android-arm64 --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS; then break; fi
-            if [ "$attempt" = 3 ]; then exit 1; fi
-            echo "::warning::فشلت المحاولة $attempt، ننتظر ثم نعيد"
-            sleep $((attempt * 60))
-          done
+          flutter build apk --release --target-platform android-arm64 --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
 
       - name: 11.5 Verify APK Signature & Manifest
         run: |
