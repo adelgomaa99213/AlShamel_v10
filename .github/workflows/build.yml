@@ -140,21 +140,10 @@ jobs:
               open(path, 'w', encoding='utf-8').write(s)
 
           settings = glob.glob('android/settings.gradle*')[0]
-          app = glob.glob('android/app/build.gradle*')[0]
           edit(settings, r'(com\.android\.application["\x27]\)?\s+version\s+["\x27])[\d.]+', r'\g<1>8.2.2', r'8\.2\.2')
-          edit(app, r'compileSdk(Version)?\s*=?\s*(flutter\.compileSdkVersion|\d+)', 'compileSdk = 35', r'compileSdk = 35')
           edit('android/gradle/wrapper/gradle-wrapper.properties', r'gradle-[\d.]+-(all|bin)\.zip', r'gradle-8.4-\1.zip', r'gradle-8\.4-')
           edit('android/gradle.properties', r'android\.enableJetifier=\w+', 'android.enableJetifier=false',
                r'android\.enableJetifier=false', append='android.enableJetifier=false')
-
-          # للهواتف الحديثة: Android 8.0 فما فوق، ومعالج arm64 فقط
-          edit(app, r'minSdk(Version)?\s*=?\s*(flutter\.minSdkVersion|\d+)', 'minSdk = 26', r'minSdk = 26')
-          others = ', '.join("'lib/%s/**'" % a for a in ('armeabi-v7a', 'x86', 'x86_64'))
-          if app.endswith('.kts'):
-              block = 'android { packaging { jniLibs { excludes += listOf(%s) } } }' % others.replace("'", '"')
-          else:
-              block = 'android { packagingOptions { jniLibs { excludes += [%s] } } }' % others
-          edit(app, r'(?!x)x', '', r'jniLibs \{ excludes', append=block)
 
           # شاشة كاملة خلف الكاميرا (مرة واحدة لكل style)
           item = '<item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>'
@@ -259,12 +248,13 @@ jobs:
           flutter pub get
           dart run flutter_launcher_icons
 
-      - name: 11. Build Release APKs (arm64)
+      - name: 11. Build Release APKs (splits + universal) and AAB
         run: |
           VERSION_NAME="1.1.${{ github.run_number }}"
           BUILD_NUMBER="$((1000 + ${{ github.run_number }}))"
           DEFS="--dart-define=APP_VERSION=$VERSION_NAME --dart-define=BUILD_NUMBER=$BUILD_NUMBER --dart-define=CONFIG_URL=https://raw.githubusercontent.com/${{ github.repository }}/main/config.json"
-          flutter build apk --release --target-platform android-arm64 --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
+          flutter build apk --release --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
+          flutter build appbundle --release --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
 
       - name: 11.5 Verify APK Signature & Manifest
         run: |
@@ -274,15 +264,17 @@ jobs:
           grep -qi "$EXPECTED_CERT_SHA256" "$RUNNER_TEMP/sig.txt" \
             || { echo "::error::الملف غير موقَّع بمفتاح الإصدار"; exit 1; }
           "$BT/aapt2" dump badging "$APK" | grep -E "^package|sdkVersion|targetSdkVersion|native-code|testOnly" | tee "$RUNNER_TEMP/badging.txt"
-          grep -qx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/badging.txt" \
-            || { echo "::error::الملف يحوي معماريات غير arm64-v8a أو لا يحويها"; exit 1; }
+          for abi in armeabi-v7a arm64-v8a x86_64; do
+            grep "^native-code" "$RUNNER_TEMP/badging.txt" | grep -q "'$abi'" \
+              || { echo "::error::المعمارية $abi مفقودة من النسخة الشاملة"; exit 1; }
+            unzip -l "$APK" | grep -q "lib/$abi/libflutter.so" || { echo "::error::محرك Flutter مفقود: $abi"; exit 1; }
+          done
           # لا يُنشر تطبيق بلا مصحف: الفهرس والصفحات الـ604 والخطوط
           unzip -Z1 "$APK" > "$RUNNER_TEMP/files.txt"
           grep -qx 'assets/flutter_assets/assets/data/index.json' "$RUNNER_TEMP/files.txt" || { echo "::error::index.json غير موجود داخل APK"; exit 1; }
           PAGES=$(grep -cE '^assets/flutter_assets/assets/data/pages/[0-9]+\.json$' "$RUNNER_TEMP/files.txt" || true)
           [ "$PAGES" -eq 604 ] || { echo "::error::عدد صفحات المصحف داخل APK = $PAGES بدل 604"; exit 1; }
           grep -q '^com\.alfirdaws\.' <(grep -oE "name='[^']+'" "$RUNNER_TEMP/badging.txt" | cut -d"'" -f2) || { echo "::error::معرّف التطبيق ليس com.alfirdaws"; exit 1; }
-          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libflutter.so' || { echo "::error::محرك Flutter مفقود"; exit 1; }
 
       - name: 11.6 Enable KVM
         run: |
@@ -307,11 +299,15 @@ jobs:
           SAFE=$(printf '%s' "$APK_NAME" | tr -d '\r\n' | tr ' /\\:*?"<>|[]' '-')
           # GitHub يحذف الحروف العربية من ملفات الإصدار، فنستعمل اسماً لاتينياً هناك
           LATIN=$(printf '%s' "$SAFE" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | sed 's/^[-._]*//; s/[-._]*$//')
-          FILE="${LATIN:-AlShamel}-v1.1.${{ github.run_number }}-arm64.apk"
+          FILE="${LATIN:-AlShamel}-v1.1.${{ github.run_number }}-universal.apk"
           ARABIC="${SAFE:-app}-v1.1.${{ github.run_number }}.apk"
           mkdir -p release_output artifact_output
           cp build/app/outputs/flutter-apk/app-release.apk "release_output/$FILE"
           cp build/app/outputs/flutter-apk/app-release.apk "artifact_output/$ARABIC"
+          for abi in armeabi-v7a arm64-v8a x86_64; do
+            cp "build/app/outputs/flutter-apk/app-$abi-release.apk" "release_output/${LATIN:-AlShamel}-v1.1.${{ github.run_number }}-$abi.apk"
+          done
+          cp build/app/outputs/bundle/release/app-release.aab "artifact_output/AlShamel-v1.1.${{ github.run_number }}.aab"
           echo "file=$FILE" >> "$GITHUB_OUTPUT"
           echo "arabic=$ARABIC" >> "$GITHUB_OUTPUT"
           (cd release_output && sha256sum -- *.apk)
@@ -321,7 +317,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: apk
-          path: artifact_output/*.apk
+          path: artifact_output/*
 
       - name: 13. Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
@@ -349,5 +345,5 @@ jobs:
           NAME: ${{ steps.apk.outputs.arabic }}
           TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.1.{0}', github.run_number) }}
         run: |
-          ID=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq '.assets[] | select(.name | endswith(".apk")) | .id' | head -n 1)
+          ID=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq '.assets[] | select(.name | endswith("universal.apk")) | .id' | head -n 1)
           gh api -X PATCH "repos/${{ github.repository }}/releases/assets/$ID" -f label="$NAME"
