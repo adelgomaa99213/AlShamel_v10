@@ -39,6 +39,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          lfs: true
 
       - name: 2. Auto-Unzip Any Archive
         run: |
@@ -243,6 +244,61 @@ jobs:
           open(path, 'w', encoding='utf-8').write(s)
           PY
 
+      - name: 9.3 Restore Husary Audio Cache
+        uses: actions/cache/restore@v4
+        with:
+          path: bundled_audio/husary
+          key: husary-opus18-v1-${{ github.run_id }}
+          restore-keys: husary-opus18-v1-
+
+      - name: 9.4 Fetch Husary Audio (full mushaf, Opus)
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          command -v ffmpeg >/dev/null || { sudo apt-get update && sudo apt-get install -y ffmpeg; }
+          python3 scripts/fetch_bundled_audio.py
+          # الحجم كبير: نبني نسخة شاملة واحدة فقط
+          echo "BUNDLED=true" >> "$GITHUB_ENV"
+          echo "ABI_SPLITS=false" >> "$GITHUB_ENV"
+
+      # يحفظ التقدم حتى لو فشل التنزيل، ليكمل التشغيل التالي
+      - name: 9.45 Save Husary Audio Cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: bundled_audio/husary
+          key: husary-opus18-v1-${{ github.run_id }}
+
+      - name: 9.5 Bundle Audio (bundled_audio/<reciter_id>/*.mp3)
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, shutil, sys
+          dirs, total = [], 0
+          for d in sorted(glob.glob('bundled_audio/*/')):
+              rid = os.path.basename(d.rstrip('/'))
+              if not re.fullmatch(r'[A-Za-z0-9_-]+', rid):
+                  sys.exit('::error::اسم مجلد قارئ غير صالح: ' + rid)
+              files = [f for f in glob.glob(d + '*') if re.fullmatch(r'\d{3}(\d{3})?\.(mp3|opus)', os.path.basename(f))]
+              for f in files:
+                  if os.path.getsize(f) < 500:
+                      sys.exit('::error::ملف تالف أو مؤشر LFS لم يُجلب: ' + f)
+                  total += os.path.getsize(f)
+              if files:
+                  os.makedirs('assets/audio/' + rid, exist_ok=True)
+                  for f in files:
+                      shutil.move(f, 'assets/audio/%s/' % rid) if rid != 'husary' else os.link(f, 'assets/audio/%s/%s' % (rid, os.path.basename(f)))
+                  dirs.append(rid)
+          if total > 1500 * 1024 * 1024:
+              sys.exit('::error::حجم الصوت المدمج يتجاوز 1.5GB')
+          if dirs:
+              s = open('pubspec.yaml', encoding='utf-8').read()
+              lines = ''.join('    - assets/audio/%s/\n' % r for r in dirs if 'assets/audio/%s/' % r not in s)
+              s, n = re.subn(r'(?m)^  assets:[ \t]*\n', lambda m: m.group(0) + lines, s, count=1)
+              if n != 1:
+                  sys.exit('::error::قسم assets غير موجود في pubspec.yaml')
+              open('pubspec.yaml', 'w', encoding='utf-8').write(s)
+          print('bundled reciters:', dirs, 'MB:', total >> 20)
+          PY
+
       - name: 10. Get Packages & Generate Launcher Icons
         run: |
           flutter pub get
@@ -254,7 +310,7 @@ jobs:
           BUILD_NUMBER="$((1000 + ${{ github.run_number }}))"
           DEFS="--dart-define=APP_VERSION=$VERSION_NAME --dart-define=BUILD_NUMBER=$BUILD_NUMBER --dart-define=CONFIG_URL=https://raw.githubusercontent.com/${{ github.repository }}/main/config.json"
           flutter build apk --release --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
-          flutter build appbundle --release --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
+          [ "$BUNDLED" = "true" ] || flutter build appbundle --release --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
 
       - name: 11.5 Verify APK Signature & Manifest
         run: |
@@ -284,6 +340,7 @@ jobs:
 
       # فشل التثبيت يوقف البناء فلا يُنشر ملف لا يُثبَّت
       - name: 11.7 Install Test on Emulator
+        if: env.BUNDLED != 'true'
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -304,10 +361,10 @@ jobs:
           mkdir -p release_output artifact_output
           cp build/app/outputs/flutter-apk/app-release.apk "release_output/$FILE"
           cp build/app/outputs/flutter-apk/app-release.apk "artifact_output/$ARABIC"
-          for abi in armeabi-v7a arm64-v8a x86_64; do
+          [ "$BUNDLED" = "true" ] || for abi in armeabi-v7a arm64-v8a x86_64; do
             cp "build/app/outputs/flutter-apk/app-$abi-release.apk" "release_output/${LATIN:-AlShamel}-v1.1.${{ github.run_number }}-$abi.apk"
           done
-          cp build/app/outputs/bundle/release/app-release.aab "artifact_output/AlShamel-v1.1.${{ github.run_number }}.aab"
+          [ "$BUNDLED" = "true" ] || cp build/app/outputs/bundle/release/app-release.aab "artifact_output/AlShamel-v1.1.${{ github.run_number }}.aab"
           echo "file=$FILE" >> "$GITHUB_OUTPUT"
           echo "arabic=$ARABIC" >> "$GITHUB_OUTPUT"
           (cd release_output && sha256sum -- *.apk)
