@@ -1,0 +1,108 @@
+{
+  "is_active": true,
+  "maintenance_message": "",
+  "latest_version": 1,
+  "latest_version_name": "1.1.0",
+  "force_update": false,
+  "update_url": "https://al-firdaws-rust.vercel.app",
+  "changelog": "",
+  "developer_store_url": "https://al-firdaws-rust.vercel.app",
+  "rating_url": "https://al-firdaws-rust.vercel.app",
+  "contact_whatsapp": "201005868298",
+  "reciters": [],
+  "mushaf_packs": [
+    {
+      "id": "hafs",
+      "type": "text",
+      "title": "مصحف حفص",
+      "riwaya": "حفص عن عاصم",
+      "url": "https://cdn.jsdelivr.net/gh/fawazahmed0/quran-api@1/editions/ara-quranuthmanihaf.json"
+    },
+    {
+      "id": "warsh",
+      "type": "text",
+      "title": "مصحف ورش",
+      "riwaya": "ورش عن نافع",
+      "url": "https://cdn.jsdelivr.net/gh/fawazahmed0/quran-api@1/editions/ara-quranwarsh.json"
+    },
+    {
+      "id": "qaloon",
+      "type": "text",
+      "title": "مصحف قالون",
+      "riwaya": "قالون عن نافع",
+      "url": "https://cdn.jsdelivr.net/gh/fawazahmed0/quran-api@1/editions/ara-quranqaloon.json"
+    },
+    {
+      "id": "doori",
+      "type": "text",
+      "title": "مصحف الدوري",
+      "riwaya": "الدوري عن أبي عمرو",
+      "url": "https://cdn.jsdelivr.net/gh/fawazahmed0/quran-api@1/editions/ara-qurandoori.json"
+    },
+    {
+      "id": "soosi",
+      "type": "text",
+      "title": "مصحف السوسي",
+      "riwaya": "السوسي عن أبي عمرو",
+      "url": "https://cdn.jsdelivr.net/gh/fawazahmed0/quran-api@1/editions/ara-quransoosi.json"
+    },
+    {
+      "id": "shouba",
+      "type": "text",
+      "title": "مصحف شعبة",
+      "riwaya": "شعبة عن عاصم",
+      "url": "https://cdn.jsdelivr.net/gh/fawazahmed0/quran-api@1/editions/ara-quranshouba.json"
+    },
+    {
+      "id": "abdullah_kamel",
+      "type": "audio_surah",
+      "title": "عبد الله كامل (رحمه الله)",
+      "riwaya": "حفص عن عاصم",
+      "url": "https://server16.mp3quran.net/kamel/Rewayat-Hafs-A-n-Assem/"
+    },
+    {
+      "id": "husary_qalon",
+      "type": "audio_surah",
+      "title": "محمود خليل الحصري (قالون)",
+      "riwaya": "قالون عن نافع",
+      "url": "https://server13.mp3quran.net/husr/Rewayat-Qalon-A-n-Nafi/"
+    },
+    {
+      "id": "soufi_duri",
+      "type": "audio_surah",
+      "title": "عبد الرشيد صوفي (الدوري عن أبي عمرو)",
+      "riwaya": "الدوري عن أبي عمرو",
+      "url": "https://server16.mp3quran.net/soufi/Rewayat-Aldori-A-n-Abi-Amr/"
+    },
+    {
+      "id": "soufi_susi",
+      "type": "audio_surah",
+      "title": "عبد الرشيد صوفي (السوسي عن أبي عمرو)",
+      "riwaya": "السوسي عن أبي عمرو",
+      "url": "https://server16.mp3quran.net/soufi/Rewayat-Assosi-A-n-Abi-Amr/"
+    },
+    {
+      "id": "soufi_khalaf",
+      "type": "audio_surah",
+      "title": "عبد الرشيد صوفي (خلف عن حمزة)",
+      "riwaya": "خلف عن حمزة",
+      "url": "https://server16.mp3quran.net/soufi/Rewayat-Khalaf-A-n-Hamzah/"
+    }
+  ],
+  "library_extra": [
+    {
+      "id": "muyassar",
+      "title": "التفسير الميسر",
+      "author": "مجمع الملك فهد",
+      "category": "التفاسير",
+      "json": "https://cdn.jsdelivr.net/gh/fawazahmed0/quran-api@1/editions/ara-kingfahadquranc.json"
+    },
+    {
+      "id": "jalalayn",
+      "title": "تفسير الجلالين",
+      "author": "المحلي والسيوطي",
+      "category": "التفاسير",
+      "json": "https://cdn.jsdelivr.net/gh/fawazahmed0/quran-api@1/editions/ara-jalaladdinalmah.json"
+    }
+  ]
+}
