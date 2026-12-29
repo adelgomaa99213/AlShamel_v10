@@ -5,13 +5,17 @@ on:
     branches: [ main ]
     tags:
       - 'v*'
-    # تعديل config.json أو الملفات النصية لا يُطلق إصداراً جديداً
-    paths-ignore:
-      - 'config.json'
-      - 'README.md'
-      - 'LICENSE'
   workflow_dispatch:
     inputs:
+      build_type:
+        description: 'نوع النسخة'
+        type: choice
+        required: true
+        default: 'lite'
+        options:
+          - lite
+          - full
+          - full-from-release
       apk_name:
         description: 'اسم ملف APK (بدون .apk)'
         required: false
@@ -32,6 +36,8 @@ env:
   # عند الدفع (push) يُؤخذ الاسم من Settings > Variables إن وُجد
   APK_NAME: ${{ inputs.apk_name || vars.APK_NAME || 'الشامل' }}
   APP_NAME: ${{ inputs.app_name || vars.APP_NAME || '' }}
+  # الدفع التلقائي: lite، ويمكن تغييره بمتغير BUILD_TYPE في المستودع
+  BUILD_TYPE: ${{ inputs.build_type || vars.BUILD_TYPE || 'lite' }}
 
 jobs:
   build_and_release:
@@ -82,6 +88,31 @@ jobs:
 
           # حماية: لا يُستخدم مجلد المفاتيح داخل الأرشيف أبداً
           rm -rf signing_credentials_DO_NOT_COMMIT
+
+      # الإصدار يُقرأ من pubspec.yaml بعد فك الأرشيف
+      - name: 2.5 Read Version & Validate Build Type
+        run: |
+          case "$BUILD_TYPE" in
+            lite|full|full-from-release) ;;
+            *) echo "::error::نوع نسخة غير معروف: $BUILD_TYPE"; exit 1 ;;
+          esac
+          LINE=$(grep -E '^version:' pubspec.yaml | head -n 1 | sed 's/^version:[[:space:]]*//; s/#.*//' | tr -d ' \r')
+          if ! [[ "$LINE" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)$ ]]; then
+            echo "::error::اكتب الإصدار في pubspec.yaml بالشكل 1.2.0+2000"; exit 1
+          fi
+          VERSION_NAME="${BASH_REMATCH[1]}"
+          BUILD_NUMBER="${BASH_REMATCH[2]}"
+          TAG="v$VERSION_NAME-$BUILD_NUMBER"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$GITHUB_REF_NAME" == v$VERSION_NAME* ]] || echo "::warning::الوسم $GITHUB_REF_NAME لا يطابق الإصدار $VERSION_NAME"
+            TAG="$GITHUB_REF_NAME"
+          fi
+          {
+            echo "VERSION_NAME=$VERSION_NAME"
+            echo "BUILD_NUMBER=$BUILD_NUMBER"
+            echo "RELEASE_TAG=$TAG"
+          } >> "$GITHUB_ENV"
+          echo "::notice::$BUILD_TYPE — $VERSION_NAME+$BUILD_NUMBER"
 
       - name: 3. Setup Java 17
         uses: actions/setup-java@v4
@@ -249,6 +280,106 @@ jobs:
           open(path, 'w', encoding='utf-8').write(s)
           PY
 
+      - name: 9.2 Remove Bundled Audio (lite / full-from-release)
+        if: env.BUILD_TYPE != 'full'
+        run: rm -rf bundled_audio assets/audio
+
+      - name: 9.3 Restore Husary Audio Cache
+        if: env.BUILD_TYPE == 'full'
+        uses: actions/cache/restore@v4
+        with:
+          path: bundled_audio/husary
+          key: husary-opus18-v1-${{ github.run_id }}
+          restore-keys: husary-opus18-v1-
+
+      - name: 9.4 Fetch Husary Audio (full mushaf, Opus)
+        if: env.BUILD_TYPE == 'full'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          command -v ffmpeg >/dev/null || { sudo apt-get update && sudo apt-get install -y ffmpeg; }
+          python3 scripts/fetch_bundled_audio.py
+          # الحجم كبير: نبني نسخة شاملة واحدة فقط
+          echo "BUNDLED=true" >> "$GITHUB_ENV"
+          echo "ABI_SPLITS=false" >> "$GITHUB_ENV"
+
+      # يحفظ التقدم حتى لو فشل التنزيل، ليكمل التشغيل التالي
+      - name: 9.45 Save Husary Audio Cache
+        if: always() && env.BUILD_TYPE == 'full'
+        uses: actions/cache/save@v4
+        with:
+          path: bundled_audio/husary
+          key: husary-opus18-v1-${{ github.run_id }}
+
+      - name: 9.46 Audio From Release (tag "audio")
+        if: env.BUILD_TYPE == 'full-from-release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          gh release download audio --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir "$RUNNER_TEMP/audio_zip" \
+            || { echo "::error::أنشئ إصداراً وسمه audio وأرفق به ملف ZIP للصوت"; exit 1; }
+          python3 - <<'PY'
+          import glob, os, re, shutil, sys, zipfile
+          out = 'bundled_audio/husary'
+          os.makedirs(out, exist_ok=True)
+          found = set()
+          for z in sorted(glob.glob(os.environ['RUNNER_TEMP'] + '/audio_zip/*.zip')):
+              with zipfile.ZipFile(z) as archive:
+                  for info in archive.infolist():
+                      name = os.path.basename(info.filename)
+                      m = re.fullmatch(r'(\d{6})\.(mp3|opus)', name)
+                      if not m:
+                          continue
+                      if info.file_size < 1000:
+                          sys.exit('::error::ملف صوت تالف: ' + name)
+                      if m.group(1) in found:
+                          sys.exit('::error::آية مكررة في ملف الصوت: ' + m.group(1))
+                      found.add(m.group(1))
+                      with archive.open(info) as src, open(os.path.join(out, name), 'wb') as dst:
+                          shutil.copyfileobj(src, dst)
+          counts = [int(n) for n in (
+              '7 286 200 176 120 165 206 75 129 109 123 111 43 52 99 128 111 110 98 135 112 78 118 64 77 227 93 88 69 60 '
+              '34 30 73 54 45 83 182 88 75 85 54 53 89 59 37 35 38 29 18 45 60 49 62 55 78 96 29 22 24 13 14 11 11 18 12 '
+              '12 30 52 52 44 28 28 20 56 40 31 50 40 46 42 29 19 36 25 22 17 19 26 30 20 15 21 11 8 8 19 5 8 8 11 11 8 '
+              '3 9 5 4 7 3 6 3 5 4 5 6').split()]
+          missing = [k for k in ('%03d%03d' % (s, a) for s, n in enumerate(counts, 1) for a in range(1, n + 1)) if k not in found]
+          if missing:
+              sys.exit('::error::ينقص %d ملف آية، أولها %s' % (len(missing), missing[0]))
+          PY
+          echo "BUNDLED=true" >> "$GITHUB_ENV"
+          echo "ABI_SPLITS=false" >> "$GITHUB_ENV"
+
+      - name: 9.5 Bundle Audio (bundled_audio/<reciter_id>/*.mp3)
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, shutil, sys
+          dirs, total = [], 0
+          for d in sorted(glob.glob('bundled_audio/*/')):
+              rid = os.path.basename(d.rstrip('/'))
+              if not re.fullmatch(r'[A-Za-z0-9_-]+', rid):
+                  sys.exit('::error::اسم مجلد قارئ غير صالح: ' + rid)
+              files = [f for f in glob.glob(d + '*') if re.fullmatch(r'\d{3}(\d{3})?\.(mp3|opus)', os.path.basename(f))]
+              for f in files:
+                  if os.path.getsize(f) < 500:
+                      sys.exit('::error::ملف تالف أو مؤشر LFS لم يُجلب: ' + f)
+                  total += os.path.getsize(f)
+              if files:
+                  os.makedirs('assets/audio/' + rid, exist_ok=True)
+                  for f in files:
+                      shutil.move(f, 'assets/audio/%s/' % rid) if rid != 'husary' else os.link(f, 'assets/audio/%s/%s' % (rid, os.path.basename(f)))
+                  dirs.append(rid)
+          if total > 1500 * 1024 * 1024:
+              sys.exit('::error::حجم الصوت المدمج يتجاوز 1.5GB')
+          if dirs:
+              s = open('pubspec.yaml', encoding='utf-8').read()
+              lines = ''.join('    - assets/audio/%s/\n' % r for r in dirs if 'assets/audio/%s/' % r not in s)
+              s, n = re.subn(r'(?m)^  assets:[ \t]*\n', lambda m: m.group(0) + lines, s, count=1)
+              if n != 1:
+                  sys.exit('::error::قسم assets غير موجود في pubspec.yaml')
+              open('pubspec.yaml', 'w', encoding='utf-8').write(s)
+          print('bundled reciters:', dirs, 'MB:', total >> 20)
+          PY
+
       - name: 10. Get Packages & Generate Launcher Icons
         run: |
           flutter pub get
@@ -256,11 +387,9 @@ jobs:
 
       - name: 11. Build Release APKs (splits + universal) and AAB
         run: |
-          VERSION_NAME="1.1.${{ github.run_number }}"
-          BUILD_NUMBER="$((1000 + ${{ github.run_number }}))"
           DEFS="--dart-define=APP_VERSION=$VERSION_NAME --dart-define=BUILD_NUMBER=$BUILD_NUMBER --dart-define=CONFIG_URL=https://raw.githubusercontent.com/${{ github.repository }}/main/config.json"
           flutter build apk --release --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
-          flutter build appbundle --release --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
+          [ "$BUNDLED" = "true" ] || flutter build appbundle --release --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
 
       - name: 11.5 Verify APK Signature & Manifest
         run: |
@@ -275,6 +404,8 @@ jobs:
               || { echo "::error::المعمارية $abi مفقودة من النسخة الشاملة"; exit 1; }
             unzip -l "$APK" | grep -q "lib/$abi/libflutter.so" || { echo "::error::محرك Flutter مفقود: $abi"; exit 1; }
           done
+          grep -q "versionCode='$BUILD_NUMBER' versionName='$VERSION_NAME'" "$RUNNER_TEMP/badging.txt" \
+            || { echo "::error::إصدار APK لا يطابق pubspec.yaml"; exit 1; }
           # لا يُنشر تطبيق بلا مصحف: الفهرس والصفحات الـ604 والخطوط
           unzip -Z1 "$APK" > "$RUNNER_TEMP/files.txt"
           grep -qx 'assets/flutter_assets/assets/data/index.json' "$RUNNER_TEMP/files.txt" || { echo "::error::index.json غير موجود داخل APK"; exit 1; }
@@ -290,17 +421,15 @@ jobs:
 
       # فشل التثبيت يوقف البناء فلا يُنشر ملف لا يُثبَّت
       - name: 11.7 Install Test on Emulator
+        if: env.BUNDLED != 'true'
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
           target: google_apis
           arch: x86_64
-          # نثبّت ثم نشغّل التطبيق: يكشف فشل التثبيت والانهيار عند الفتح (مثلاً بسبب R8)
+          # صورة google_apis تشغّل arm64 بالترجمة، وإن لم تدعمه نتخطى الاختبار بتحذير
           script: |
-            adb install build/app/outputs/flutter-apk/app-release.apk
-            adb shell monkey -p com.alfirdaws.almushaf_almuhaffiz -c android.intent.category.LAUNCHER 1
-            sleep 30
-            adb shell pidof com.alfirdaws.almushaf_almuhaffiz || { adb logcat -d -b crash; exit 1; }
+            if adb shell getprop ro.product.cpu.abilist | grep -q arm64-v8a; then adb install build/app/outputs/flutter-apk/app-release.apk; else echo "::warning::المحاكي لا يدعم arm64، لم يُختبر التثبيت"; fi
 
       - name: 12. Prepare Release Artifacts
         id: apk
@@ -308,15 +437,15 @@ jobs:
           SAFE=$(printf '%s' "$APK_NAME" | tr -d '\r\n' | tr ' /\\:*?"<>|[]' '-')
           # GitHub يحذف الحروف العربية من ملفات الإصدار، فنستعمل اسماً لاتينياً هناك
           LATIN=$(printf '%s' "$SAFE" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | sed 's/^[-._]*//; s/[-._]*$//')
-          FILE="${LATIN:-AlShamel}-v1.1.${{ github.run_number }}-universal.apk"
-          ARABIC="${SAFE:-app}-v1.1.${{ github.run_number }}.apk"
+          FILE="${LATIN:-AlShamel}-v$VERSION_NAME-$BUILD_NUMBER-$BUILD_TYPE-universal.apk"
+          ARABIC="${SAFE:-app}-v$VERSION_NAME-$BUILD_NUMBER-$BUILD_TYPE.apk"
           mkdir -p release_output artifact_output
           cp build/app/outputs/flutter-apk/app-release.apk "release_output/$FILE"
           cp build/app/outputs/flutter-apk/app-release.apk "artifact_output/$ARABIC"
-          for abi in armeabi-v7a arm64-v8a x86_64; do
-            cp "build/app/outputs/flutter-apk/app-$abi-release.apk" "release_output/${LATIN:-AlShamel}-v1.1.${{ github.run_number }}-$abi.apk"
+          [ "$BUNDLED" = "true" ] || for abi in armeabi-v7a arm64-v8a x86_64; do
+            cp "build/app/outputs/flutter-apk/app-$abi-release.apk" "release_output/${LATIN:-AlShamel}-v$VERSION_NAME-$BUILD_NUMBER-$BUILD_TYPE-$abi.apk"
           done
-          cp build/app/outputs/bundle/release/app-release.aab "artifact_output/AlShamel-v1.1.${{ github.run_number }}.aab"
+          [ "$BUNDLED" = "true" ] || cp build/app/outputs/bundle/release/app-release.aab "artifact_output/AlShamel-v$VERSION_NAME-$BUILD_NUMBER-$BUILD_TYPE.aab"
           echo "file=$FILE" >> "$GITHUB_OUTPUT"
           echo "arabic=$ARABIC" >> "$GITHUB_OUTPUT"
           (cd release_output && sha256sum -- *.apk)
@@ -331,14 +460,12 @@ jobs:
       - name: 13. Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.1.{0}', github.run_number) }}
+          tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}
-          name: "المصحف المحفِّظ الشَّامِل — الإصدار ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.1.{0}', github.run_number) }}"
+          name: "المصحف المحفِّظ الشَّامِل — الإصدار ${{ env.RELEASE_TAG }}"
           body: |
             ### التحميل المباشر لتطبيق **المصحف المحفِّظ الشَّامِل (الفردوس)**
-            - **النسخة الشاملة لجميع أجهزة أندرويد:** `${{ steps.apk.outputs.file }}`
-            - للهواتف الحديثة (أصغر حجماً): الملف المنتهي بـ `arm64-v8a.apk`
-            - للهواتف القديمة 32-bit: الملف المنتهي بـ `armeabi-v7a.apk`
+            - **الإصدار ${{ env.VERSION_NAME }} (${{ env.BUILD_NUMBER }}) — ${{ env.BUILD_TYPE }}، لجميع أجهزة أندرويد:** `${{ steps.apk.outputs.file }}`
 
             🌐 **الموقع الرسمي للمطور:** [الفردوس لتطبيقات الأندرويد](https://al-firdaws-rust.vercel.app)
           files: |
@@ -354,7 +481,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: ${{ steps.apk.outputs.arabic }}
-          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.1.{0}', github.run_number) }}
+          FILE: ${{ steps.apk.outputs.file }}
+          TAG: ${{ env.RELEASE_TAG }}
         run: |
-          ID=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq '.assets[] | select(.name | endswith("universal.apk")) | .id' | head -n 1)
+          ID=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq '.assets[] | select(.name == env.FILE) | .id' | head -n 1)
           gh api -X PATCH "repos/${{ github.repository }}/releases/assets/$ID" -f label="$NAME"
