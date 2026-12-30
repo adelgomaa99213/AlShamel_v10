@@ -7,6 +7,15 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      build_type:
+        description: 'الصوت: lite = بدون صوت (أصغر) | full = صوت مدمج | full-from-release = صوت مدمج من إصدار audio'
+        type: choice
+        required: true
+        default: 'lite'
+        options:
+          - lite
+          - full
+          - full-from-release
       apk_name:
         description: 'اسم ملف APK (بدون .apk)'
         required: false
@@ -27,7 +36,8 @@ env:
   # عند الدفع (push) يُؤخذ الاسم من Settings > Variables إن وُجد
   APK_NAME: ${{ inputs.apk_name || vars.APK_NAME || 'الشامل' }}
   APP_NAME: ${{ inputs.app_name || vars.APP_NAME || '' }}
-  BUILD_TYPE: lite   # تحديث فقط: بلا صوت مدمج
+  # الدفع التلقائي: lite، ويمكن تغييره بمتغير BUILD_TYPE في المستودع
+  BUILD_TYPE: ${{ inputs.build_type || vars.BUILD_TYPE || 'lite' }}
 
 jobs:
   build_and_release:
@@ -100,7 +110,9 @@ jobs:
           {
             echo "VERSION_NAME=$VERSION_NAME"
             echo "BUILD_NUMBER=$BUILD_NUMBER"
+            if [ "$BUILD_TYPE" != "lite" ]; then TAG="$TAG-full"; fi
             echo "RELEASE_TAG=$TAG"
+            echo "VERSION_CODE=$((2000 + BUILD_NUMBER))"
           } >> "$GITHUB_ENV"
           echo "::notice::$BUILD_TYPE — $VERSION_NAME+$BUILD_NUMBER"
 
@@ -116,6 +128,15 @@ jobs:
           flutter-version: '3.27.4'
           channel: 'stable'
           cache: true
+
+      - name: 4.2 Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('scripts/android/app_build.gradle', 'pubspec.yaml') }}
+          restore-keys: gradle-${{ runner.os }}-
 
       - name: 4.5 Static Analysis (fails fast, on errors only)
         run: |
@@ -270,41 +291,139 @@ jobs:
           open(path, 'w', encoding='utf-8').write(s)
           PY
 
-      - name: 9.2 Remove Bundled Audio
+      - name: 9.2 Remove Bundled Audio (lite / full-from-release)
+        if: env.BUILD_TYPE != 'full'
         run: rm -rf bundled_audio assets/audio
+
+      - name: 9.3 Restore Husary Audio Cache
+        if: env.BUILD_TYPE == 'full'
+        uses: actions/cache/restore@v4
+        with:
+          path: bundled_audio/husary
+          key: husary-opus18-v1-${{ github.run_id }}
+          restore-keys: husary-opus18-v1-
+
+      - name: 9.4 Fetch Husary Audio (full mushaf, Opus)
+        if: env.BUILD_TYPE == 'full'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          command -v ffmpeg >/dev/null || { sudo apt-get update && sudo apt-get install -y ffmpeg; }
+          python3 scripts/fetch_bundled_audio.py
+          # الحجم كبير: نبني نسخة شاملة واحدة فقط
+          echo "BUNDLED=true" >> "$GITHUB_ENV"
+          echo "ABI_SPLITS=false" >> "$GITHUB_ENV"
+
+      # يحفظ التقدم حتى لو فشل التنزيل، ليكمل التشغيل التالي
+      - name: 9.45 Save Husary Audio Cache
+        if: always() && env.BUILD_TYPE == 'full'
+        uses: actions/cache/save@v4
+        with:
+          path: bundled_audio/husary
+          key: husary-opus18-v1-${{ github.run_id }}
+
+      - name: 9.46 Audio From Release (tag "audio")
+        if: env.BUILD_TYPE == 'full-from-release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          gh release download audio --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir "$RUNNER_TEMP/audio_zip" \
+            || { echo "::error::أنشئ إصداراً وسمه audio وأرفق به ملف ZIP للصوت"; exit 1; }
+          python3 - <<'PY'
+          import glob, os, re, shutil, sys, zipfile
+          out = 'bundled_audio/husary'
+          os.makedirs(out, exist_ok=True)
+          found = set()
+          for z in sorted(glob.glob(os.environ['RUNNER_TEMP'] + '/audio_zip/*.zip')):
+              with zipfile.ZipFile(z) as archive:
+                  for info in archive.infolist():
+                      name = os.path.basename(info.filename)
+                      m = re.fullmatch(r'(\d{6})\.(mp3|opus)', name)
+                      if not m:
+                          continue
+                      if info.file_size < 1000:
+                          sys.exit('::error::ملف صوت تالف: ' + name)
+                      if m.group(1) in found:
+                          sys.exit('::error::آية مكررة في ملف الصوت: ' + m.group(1))
+                      found.add(m.group(1))
+                      with archive.open(info) as src, open(os.path.join(out, name), 'wb') as dst:
+                          shutil.copyfileobj(src, dst)
+          counts = [int(n) for n in (
+              '7 286 200 176 120 165 206 75 129 109 123 111 43 52 99 128 111 110 98 135 112 78 118 64 77 227 93 88 69 60 '
+              '34 30 73 54 45 83 182 88 75 85 54 53 89 59 37 35 38 29 18 45 60 49 62 55 78 96 29 22 24 13 14 11 11 18 12 '
+              '12 30 52 52 44 28 28 20 56 40 31 50 40 46 42 29 19 36 25 22 17 19 26 30 20 15 21 11 8 8 19 5 8 8 11 11 8 '
+              '3 9 5 4 7 3 6 3 5 4 5 6').split()]
+          missing = [k for k in ('%03d%03d' % (s, a) for s, n in enumerate(counts, 1) for a in range(1, n + 1)) if k not in found]
+          if missing:
+              sys.exit('::error::ينقص %d ملف آية، أولها %s' % (len(missing), missing[0]))
+          PY
+          echo "BUNDLED=true" >> "$GITHUB_ENV"
+          echo "ABI_SPLITS=false" >> "$GITHUB_ENV"
+
+      - name: 9.5 Bundle Audio (bundled_audio/<reciter_id>/*.mp3)
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, shutil, sys
+          dirs, total = [], 0
+          for d in sorted(glob.glob('bundled_audio/*/')):
+              rid = os.path.basename(d.rstrip('/'))
+              if not re.fullmatch(r'[A-Za-z0-9_-]+', rid):
+                  sys.exit('::error::اسم مجلد قارئ غير صالح: ' + rid)
+              files = [f for f in glob.glob(d + '*') if re.fullmatch(r'\d{3}(\d{3})?\.(mp3|opus)', os.path.basename(f))]
+              for f in files:
+                  if os.path.getsize(f) < 500:
+                      sys.exit('::error::ملف تالف أو مؤشر LFS لم يُجلب: ' + f)
+                  total += os.path.getsize(f)
+              if files:
+                  os.makedirs('assets/audio/' + rid, exist_ok=True)
+                  for f in files:
+                      shutil.move(f, 'assets/audio/%s/' % rid) if rid != 'husary' else os.link(f, 'assets/audio/%s/%s' % (rid, os.path.basename(f)))
+                  dirs.append(rid)
+          if total > 1500 * 1024 * 1024:
+              sys.exit('::error::حجم الصوت المدمج يتجاوز 1.5GB')
+          if dirs:
+              s = open('pubspec.yaml', encoding='utf-8').read()
+              lines = ''.join('    - assets/audio/%s/\n' % r for r in dirs if 'assets/audio/%s/' % r not in s)
+              s, n = re.subn(r'(?m)^  assets:[ \t]*\n', lambda m: m.group(0) + lines, s, count=1)
+              if n != 1:
+                  sys.exit('::error::قسم assets غير موجود في pubspec.yaml')
+              open('pubspec.yaml', 'w', encoding='utf-8').write(s)
+          print('bundled reciters:', dirs, 'MB:', total >> 20)
+          PY
 
       - name: 10. Get Packages & Generate Launcher Icons
         run: |
           flutter pub get
           dart run flutter_launcher_icons
 
-      - name: 11. Build Release APKs (splits + universal) and AAB
+      - name: 11. Build slim arm64 APK
         run: |
-          DEFS="--dart-define=APP_VERSION=$VERSION_NAME --dart-define=BUILD_NUMBER=$BUILD_NUMBER --dart-define=CONFIG_URL=https://raw.githubusercontent.com/${{ github.repository }}/main/config.json"
-          flutter build apk --release --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
-          [ "$BUNDLED" = "true" ] || flutter build appbundle --release --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" $DEFS
+          UPDATE_URL="${{ vars.UPDATE_URL || format('https://github.com/{0}/releases/latest/download/update.json', github.repository) }}"
+          if [ "$BUILD_TYPE" != "lite" ]; then UPDATE_URL=""; fi
+          flutter build apk --release --split-per-abi --target-platform android-arm64 \
+            --obfuscate --split-debug-info=build/symbols \
+            --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" \
+            --dart-define=APP_VERSION="$VERSION_NAME" --dart-define=BUILD_NUMBER="$BUILD_NUMBER" \
+            --dart-define=CONFIG_URL="https://raw.githubusercontent.com/${{ github.repository }}/main/config.json" \
+            --dart-define=UPDATE_URL="$UPDATE_URL"
+          echo "APK=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk" >> "$GITHUB_ENV"
 
       - name: 11.5 Verify APK Signature & Manifest
         run: |
-          APK=build/app/outputs/flutter-apk/app-release.apk
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           "$BT/apksigner" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/sig.txt"
           grep -qi "$EXPECTED_CERT_SHA256" "$RUNNER_TEMP/sig.txt" \
             || { echo "::error::الملف غير موقَّع بمفتاح الإصدار"; exit 1; }
           "$BT/aapt2" dump badging "$APK" | grep -E "^package|sdkVersion|targetSdkVersion|native-code|testOnly" | tee "$RUNNER_TEMP/badging.txt"
-          for abi in armeabi-v7a arm64-v8a x86_64; do
-            grep "^native-code" "$RUNNER_TEMP/badging.txt" | grep -q "'$abi'" \
-              || { echo "::error::المعمارية $abi مفقودة من النسخة الشاملة"; exit 1; }
-            unzip -l "$APK" | grep -q "lib/$abi/libflutter.so" || { echo "::error::محرك Flutter مفقود: $abi"; exit 1; }
-          done
-          grep -q "versionCode='$BUILD_NUMBER' versionName='$VERSION_NAME'" "$RUNNER_TEMP/badging.txt" \
-            || { echo "::error::إصدار APK لا يطابق pubspec.yaml"; exit 1; }
+          grep -q "lib/arm64-v8a/libflutter.so" <(unzip -l "$APK") || { echo "::error::arm64 engine missing"; exit 1; }
+          grep -q "name='com.alfirdaws.almushaf_almuhaffiz'" "$RUNNER_TEMP/badging.txt" || { echo "::error::wrong applicationId"; exit 1; }
+          grep -q "versionCode='$VERSION_CODE' versionName='$VERSION_NAME'" "$RUNNER_TEMP/badging.txt" \
+            || { echo "::error::expected versionCode $VERSION_CODE"; exit 1; }
           # لا يُنشر تطبيق بلا مصحف: الفهرس والصفحات الـ604 والخطوط
           unzip -Z1 "$APK" > "$RUNNER_TEMP/files.txt"
           grep -qx 'assets/flutter_assets/assets/data/index.json' "$RUNNER_TEMP/files.txt" || { echo "::error::index.json غير موجود داخل APK"; exit 1; }
           PAGES=$(grep -cE '^assets/flutter_assets/assets/data/pages/[0-9]+\.json$' "$RUNNER_TEMP/files.txt" || true)
           [ "$PAGES" -eq 604 ] || { echo "::error::عدد صفحات المصحف داخل APK = $PAGES بدل 604"; exit 1; }
-          grep -q '^com\.alfirdaws\.' <(grep -oE "name='[^']+'" "$RUNNER_TEMP/badging.txt" | cut -d"'" -f2) || { echo "::error::معرّف التطبيق ليس com.alfirdaws"; exit 1; }
 
       - name: 11.6 Enable KVM
         run: |
@@ -322,26 +441,64 @@ jobs:
           arch: x86_64
           # صورة google_apis تشغّل arm64 بالترجمة، وإن لم تدعمه نتخطى الاختبار بتحذير
           script: |
-            if adb shell getprop ro.product.cpu.abilist | grep -q arm64-v8a; then adb install build/app/outputs/flutter-apk/app-release.apk; else echo "::warning::المحاكي لا يدعم arm64، لم يُختبر التثبيت"; fi
+            if adb shell getprop ro.product.cpu.abilist | grep -q arm64-v8a; then adb install build/app/outputs/flutter-apk/app-arm64-v8a-release.apk; else echo "::warning::المحاكي لا يدعم arm64، لم يُختبر التثبيت"; fi
 
-      - name: 12. Prepare Release Artifacts
+      - name: 12. Prepare APK, patches and update.json
         id: apk
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          SAFE=$(printf '%s' "$APK_NAME" | tr -d '\r\n' | tr ' /\\:*?"<>|[]' '-')
-          # GitHub يحذف الحروف العربية من ملفات الإصدار، فنستعمل اسماً لاتينياً هناك
-          LATIN=$(printf '%s' "$SAFE" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | sed 's/^[-._]*//; s/[-._]*$//')
-          FILE="${LATIN:-AlShamel}-v$VERSION_NAME-$BUILD_NUMBER-$BUILD_TYPE-universal.apk"
-          ARABIC="${SAFE:-app}-v$VERSION_NAME-$BUILD_NUMBER-$BUILD_TYPE.apk"
-          mkdir -p release_output artifact_output
-          cp build/app/outputs/flutter-apk/app-release.apk "release_output/$FILE"
-          cp build/app/outputs/flutter-apk/app-release.apk "artifact_output/$ARABIC"
-          [ "$BUNDLED" = "true" ] || for abi in armeabi-v7a arm64-v8a x86_64; do
-            cp "build/app/outputs/flutter-apk/app-$abi-release.apk" "release_output/${LATIN:-AlShamel}-v$VERSION_NAME-$BUILD_NUMBER-$BUILD_TYPE-$abi.apk"
-          done
-          [ "$BUNDLED" = "true" ] || cp build/app/outputs/bundle/release/app-release.aab "artifact_output/AlShamel-v$VERSION_NAME-$BUILD_NUMBER-$BUILD_TYPE.aab"
+          sudo apt-get update -qq && sudo apt-get install -y -qq bsdiff
+          mkdir -p release_output artifact_output "$RUNNER_TEMP/old"
+          FILE="AlShamel-v$VERSION_NAME-$BUILD_NUMBER-$BUILD_TYPE-arm64-v8a.apk"
+          cp "$APK" "release_output/$FILE"
+          cp "$APK" "artifact_output/$FILE"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::Release $RELEASE_TAG exists. Raise the number after + in pubspec.yaml"; exit 1
+          fi
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          : > "$RUNNER_TEMP/patches.jsonl"
+          COUNT=0
+          # patches from the last 3 releases, for users who skipped versions
+          gh release list --limit 20 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/tags.txt"
+          while read -r TAG; do
+            [ "$COUNT" -lt 3 ] || break
+            [ "$BUNDLED" != "true" ] || break
+            D="$RUNNER_TEMP/old/$COUNT"
+            gh release download "$TAG" --pattern '*-lite-arm64-v8a.apk' --dir "$D" 2>/dev/null || continue
+            OLD=$(ls "$D"/*.apk | head -n 1)
+            "$BT/apksigner" verify --print-certs "$OLD" > "$D/sig.txt"
+            grep -qi "$EXPECTED_CERT_SHA256" "$D/sig.txt" || { echo "::error::$TAG was signed with a different key"; exit 1; }
+            BADGE=$("$BT/aapt2" dump badging "$OLD" | grep '^package')
+            [[ "$BADGE" == *"name='com.alfirdaws.almushaf_almuhaffiz'"* ]] || { echo "::error::applicationId changed since $TAG"; exit 1; }
+            OLD_CODE=$(sed -E "s/.*versionCode='([0-9]+)'.*/\1/" <<< "$BADGE")
+            [ "$VERSION_CODE" -gt "$OLD_CODE" ] || { echo "::error::versionCode $VERSION_CODE is not above $OLD_CODE ($TAG)"; exit 1; }
+            OLD_SHA=$(sha256sum "$OLD" | cut -d' ' -f1)
+            P="update-from-$OLD_CODE.patch"
+            bsdiff "$OLD" "$APK" "release_output/$P"
+            bspatch "$OLD" "$RUNNER_TEMP/rebuilt.apk" "release_output/$P"
+            cmp "$APK" "$RUNNER_TEMP/rebuilt.apk"
+            SIZE=$(stat -c%s "release_output/$P")
+            echo "::notice::patch from $TAG: $((SIZE / 1024)) KB (full $(( $(stat -c%s "$APK") / 1024 )) KB)"
+            jq -nc --arg from "$OLD_SHA" --arg sha "$(sha256sum "release_output/$P" | cut -d' ' -f1)" \
+              --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$P" --argjson size "$SIZE" \
+              '{fromSha256:$from, sha256:$sha, url:$url, size:$size}' >> "$RUNNER_TEMP/patches.jsonl"
+            COUNT=$((COUNT + 1))
+          done < "$RUNNER_TEMP/tags.txt"
+          jq -n --argjson code "$VERSION_CODE" --arg name "$VERSION_NAME" \
+            --arg sha "$(sha256sum "$APK" | cut -d' ' -f1)" --argjson size "$(stat -c%s "$APK")" \
+            --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$FILE" \
+            --slurpfile patches "$RUNNER_TEMP/patches.jsonl" \
+            '{versionCode:$code, versionName:$name, apk:{url:$url, sha256:$sha, size:$size}, patches:$patches}' \
+            > release_output/update.json
           echo "file=$FILE" >> "$GITHUB_OUTPUT"
-          echo "arabic=$ARABIC" >> "$GITHUB_OUTPUT"
-          (cd release_output && sha256sum -- *.apk)
+          echo "arabic=$FILE" >> "$GITHUB_OUTPUT"
+
+      - name: 12.3 Keep obfuscation symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbols-${{ env.BUILD_NUMBER }}
+          path: build/symbols
 
       # يبقى الملف باسمه العربي هنا حتى لو غيّره GitHub في الإصدارات
       - name: 12.5 Upload APK Artifact
@@ -358,13 +515,13 @@ jobs:
           name: "المصحف المحفِّظ الشَّامِل — الإصدار ${{ env.RELEASE_TAG }}"
           body: |
             ### التحميل المباشر لتطبيق **المصحف المحفِّظ الشَّامِل (الفردوس)**
-            - **الإصدار ${{ env.VERSION_NAME }} (${{ env.BUILD_NUMBER }}) — ${{ env.BUILD_TYPE }}، لجميع أجهزة أندرويد:** `${{ steps.apk.outputs.file }}`
+            - **الإصدار ${{ env.VERSION_NAME }} (${{ env.BUILD_NUMBER }}) — ${{ env.BUILD_TYPE }}، لأجهزة أندرويد 64-بت:** `${{ steps.apk.outputs.file }}`
 
             🌐 **الموقع الرسمي للمطور:** [الفردوس لتطبيقات الأندرويد](https://al-firdaws-rust.vercel.app)
           files: |
-            release_output/*.apk
+            release_output/*
           fail_on_unmatched_files: true
-          make_latest: true
+          make_latest: ${{ env.BUILD_TYPE == 'lite' }}
           draft: false
           prerelease: false
 
