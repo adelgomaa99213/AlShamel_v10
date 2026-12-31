@@ -396,11 +396,11 @@ jobs:
           flutter pub get
           dart run flutter_launcher_icons
 
-      - name: 11. Build slim arm64 APK
+      - name: 11. Build slim APKs (arm64 + armv7)
         run: |
           UPDATE_URL="${{ vars.UPDATE_URL || format('https://github.com/{0}/releases/latest/download/update.json', github.repository) }}"
           if [ "$BUILD_TYPE" != "lite" ]; then UPDATE_URL=""; fi
-          flutter build apk --release --split-per-abi --target-platform android-arm64 \
+          flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64 \
             --obfuscate --split-debug-info=build/symbols \
             --build-name="$VERSION_NAME" --build-number="$BUILD_NUMBER" \
             --dart-define=APP_VERSION="$VERSION_NAME" --dart-define=BUILD_NUMBER="$BUILD_NUMBER" \
@@ -424,6 +424,11 @@ jobs:
           grep -qx 'assets/flutter_assets/assets/data/index.json' "$RUNNER_TEMP/files.txt" || { echo "::error::index.json غير موجود داخل APK"; exit 1; }
           PAGES=$(grep -cE '^assets/flutter_assets/assets/data/pages/[0-9]+\.json$' "$RUNNER_TEMP/files.txt" || true)
           [ "$PAGES" -eq 604 ] || { echo "::error::عدد صفحات المصحف داخل APK = $PAGES بدل 604"; exit 1; }
+
+          V7=build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+          "$BT/apksigner" verify --print-certs "$V7" | grep -qi "$EXPECTED_CERT_SHA256" || { echo "::error::armv7 signed with wrong key"; exit 1; }
+          "$BT/aapt2" dump badging "$V7" | grep -q "versionCode='$((1000 + BUILD_NUMBER))'" || { echo "::error::wrong armv7 versionCode"; exit 1; }
+          grep -q "lib/armeabi-v7a/libflutter.so" <(unzip -l "$V7") || { echo "::error::armv7 engine missing"; exit 1; }
 
       - name: 11.6 Enable KVM
         run: |
@@ -450,13 +455,16 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq bsdiff
           mkdir -p release_output artifact_output "$RUNNER_TEMP/old"
-          FILE="AlShamel-v$VERSION_NAME-$BUILD_NUMBER-$BUILD_TYPE-arm64-v8a.apk"
-          cp "$APK" "release_output/$FILE"
-          cp "$APK" "artifact_output/$FILE"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "::error::Release $RELEASE_TAG exists. Raise the number after + in pubspec.yaml"; exit 1
           fi
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          for ABI in armeabi-v7a arm64-v8a; do
+          APK="build/app/outputs/flutter-apk/app-$ABI-release.apk"
+          if [ "$ABI" = arm64-v8a ]; then VERSION_CODE=$((2000 + BUILD_NUMBER)); else VERSION_CODE=$((1000 + BUILD_NUMBER)); fi
+          FILE="AlShamel-v$VERSION_NAME-$BUILD_NUMBER-$BUILD_TYPE-$ABI.apk"
+          cp "$APK" "release_output/$FILE"
+          cp "$APK" "artifact_output/$FILE"
           : > "$RUNNER_TEMP/patches.jsonl"
           COUNT=0
           # patches from the last 3 releases, for users who skipped versions
@@ -464,8 +472,8 @@ jobs:
           while read -r TAG; do
             [ "$COUNT" -lt 3 ] || break
             [ "$BUNDLED" != "true" ] || break
-            D="$RUNNER_TEMP/old/$COUNT"
-            gh release download "$TAG" --pattern '*-lite-arm64-v8a.apk' --dir "$D" 2>/dev/null || continue
+            D="$RUNNER_TEMP/old/$ABI-$COUNT"
+            gh release download "$TAG" --pattern "*-lite-$ABI.apk" --dir "$D" 2>/dev/null || continue
             OLD=$(ls "$D"/*.apk | head -n 1)
             "$BT/apksigner" verify --print-certs "$OLD" > "$D/sig.txt"
             grep -qi "$EXPECTED_CERT_SHA256" "$D/sig.txt" || { echo "::error::$TAG was signed with a different key"; exit 1; }
@@ -474,7 +482,7 @@ jobs:
             OLD_CODE=$(sed -E "s/.*versionCode='([0-9]+)'.*/\1/" <<< "$BADGE")
             [ "$VERSION_CODE" -gt "$OLD_CODE" ] || { echo "::error::versionCode $VERSION_CODE is not above $OLD_CODE ($TAG)"; exit 1; }
             OLD_SHA=$(sha256sum "$OLD" | cut -d' ' -f1)
-            P="update-from-$OLD_CODE.patch"
+            P="update-$ABI-from-$OLD_CODE.patch"
             bsdiff "$OLD" "$APK" "release_output/$P"
             bspatch "$OLD" "$RUNNER_TEMP/rebuilt.apk" "release_output/$P"
             cmp "$APK" "$RUNNER_TEMP/rebuilt.apk"
@@ -490,7 +498,10 @@ jobs:
             --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$FILE" \
             --slurpfile patches "$RUNNER_TEMP/patches.jsonl" \
             '{versionCode:$code, versionName:$name, apk:{url:$url, sha256:$sha, size:$size}, patches:$patches}' \
-            > release_output/update.json
+            > "$RUNNER_TEMP/$ABI.json"
+          done
+          # top level = arm64 (read by apps already installed), "armv7" = older phones
+          jq --slurpfile old "$RUNNER_TEMP/armeabi-v7a.json" '. + {armv7: $old[0]}' "$RUNNER_TEMP/arm64-v8a.json" > release_output/update.json
           echo "file=$FILE" >> "$GITHUB_OUTPUT"
           echo "arabic=$FILE" >> "$GITHUB_OUTPUT"
 
@@ -515,7 +526,8 @@ jobs:
           name: "المصحف المحفِّظ الشَّامِل — الإصدار ${{ env.RELEASE_TAG }}"
           body: |
             ### التحميل المباشر لتطبيق **المصحف المحفِّظ الشَّامِل (الفردوس)**
-            - **الإصدار ${{ env.VERSION_NAME }} (${{ env.BUILD_NUMBER }}) — ${{ env.BUILD_TYPE }}، لأجهزة أندرويد 64-بت:** `${{ steps.apk.outputs.file }}`
+            - **الإصدار ${{ env.VERSION_NAME }} (${{ env.BUILD_NUMBER }}) — ${{ env.BUILD_TYPE }}، للهواتف الحديثة:** `${{ steps.apk.outputs.file }}`
+            - **للهواتف القديمة (32-بت):** الملف المنتهي بـ `armeabi-v7a.apk`
 
             🌐 **الموقع الرسمي للمطور:** [الفردوس لتطبيقات الأندرويد](https://al-firdaws-rust.vercel.app)
           files: |
@@ -536,3 +548,22 @@ jobs:
         run: |
           ID=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq '.assets[] | select(.name == env.FILE) | .id' | head -n 1)
           gh api -X PATCH "repos/${{ github.repository }}/releases/assets/$ID" -f label="$NAME"
+
+      # يظهر إشعار التحديث في التطبيق دون تعديل config.json يدوياً
+      - name: 15. Announce latest version in config.json
+        if: env.BUILD_TYPE == 'lite' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          API="repos/$GITHUB_REPOSITORY/contents/config.json"
+          SHA=""
+          if gh api "$API?ref=main" > "$RUNNER_TEMP/remote.json" 2>/dev/null; then
+            SHA=$(jq -r .sha "$RUNNER_TEMP/remote.json")
+            jq -r .content "$RUNNER_TEMP/remote.json" | base64 -d > "$RUNNER_TEMP/config.json"
+          else
+            cp config.json "$RUNNER_TEMP/config.json"
+          fi
+          jq --argjson n "$BUILD_NUMBER" --arg v "$VERSION_NAME" '.latest_version=$n | .latest_version_name=$v' \
+            "$RUNNER_TEMP/config.json" > "$RUNNER_TEMP/new.json"
+          gh api -X PUT "$API" -f message="latest version $BUILD_NUMBER" -f branch=main \
+            -f content="$(base64 -w0 "$RUNNER_TEMP/new.json")" ${SHA:+-f sha="$SHA"} > /dev/null
